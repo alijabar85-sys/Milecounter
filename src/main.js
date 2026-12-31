@@ -1,10 +1,13 @@
 import './style.css';
 import { calculateFare, formatFare, formatMiles } from './fare.js';
 const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
-import { makeDistanceTracker } from './geo.js';
+import { makeDistanceTracker, isAccurateEnough } from './geo.js';
 import {
   loadJourneys,
   saveJourneys,
+  loadActiveTrip,
+  saveActiveTrip,
+  clearActiveTrip,
   dailySummary,
   formatDateTime,
 } from './storage.js';
@@ -22,9 +25,13 @@ const state = {
   gpsDetail: '',
   gpsStatus: '',
   positionCount: 0,
+  weakSignal: false,
+  wakeLock: null,
 };
 
 function render() {
+  const typedStart = document.getElementById('manual-start')?.value ?? '';
+  const typedEnd = document.getElementById('manual-end')?.value ?? '';
   const daily = dailySummary(state.journeys);
   const running = state.status === 'running';
   const paused = state.status === 'paused';
@@ -50,7 +57,7 @@ function render() {
       <section id="panel-track" class="panel active" role="tabpanel">
         <div class="card fare-card">
           <span class="card-label">Estimated fare</span>
-          <span class="fare-value" id="live-fare">${formatFare(currentLiveMiles() > 0 ? calculateFare(currentLiveMiles()) : 0)}</span>
+          <span class="fare-value" id="live-fare">${formatFare(currentLiveFare())}</span>
           <span class="live-miles" id="live-miles">${formatMiles(currentLiveMiles())}</span>
         </div>
 
@@ -58,14 +65,7 @@ function render() {
           <span class="status-badge ${state.status}" id="status-badge">${statusLabel()}</span>
           ${
             running || paused
-              ? `<div class="live-box">
-                  <p class="live-hint ${state.gpsError ? 'gps-error' : ''}">${gpsStatusMessage()}${state.gpsDetail ? `<br /><span class="gps-detail">${state.gpsDetail}</span>` : ''}</p>
-                  ${
-                    state.gpsError === 1 && inRestrictedFrame()
-                      ? '<button id="btn-open-full" class="btn btn-open-full">Open full page for GPS</button>'
-                      : ''
-                  }
-                </div>`
+              ? `<div class="live-box">${liveBoxContent()}</div>`
               : ''
           }
         </div>
@@ -174,6 +174,24 @@ function render() {
   `;
 
   bindEvents();
+
+  // Keep a half-typed manual entry when Start, Pause etc. redraw the page.
+  if (typedStart || typedEnd) {
+    const manualStart = document.getElementById('manual-start');
+    manualStart.value = typedStart;
+    document.getElementById('manual-end').value = typedEnd;
+    manualStart.dispatchEvent(new Event('input'));
+  }
+}
+
+function liveBoxContent() {
+  return `
+    <p class="live-hint ${state.gpsError ? 'gps-error' : ''}">${gpsStatusMessage()}${state.gpsDetail ? `<br /><span class="gps-detail">${state.gpsDetail}</span>` : ''}</p>
+    ${
+      state.gpsError === 1 && inRestrictedFrame()
+        ? '<button id="btn-open-full" class="btn btn-open-full">Open full page for GPS</button>'
+        : ''
+    }`;
 }
 
 function statusLabel() {
@@ -221,13 +239,18 @@ function gpsStatusMessage() {
     return 'GPS unavailable — distance is not being tracked. You can add the journey with manual entry below.';
   }
   if (state.positionCount === 0) return 'Requesting GPS permission…';
-  if (state.positionCount === 1) return 'GPS connected — waiting for movement…';
+  if (state.weakSignal) return 'GPS signal is weak — waiting for a more accurate position…';
+  if (state.gpsMiles === 0) return 'GPS connected — waiting for movement…';
   return 'Tracking distance by GPS.';
 }
 
 function currentLiveMiles() {
   if (state.status === 'idle') return 0;
   return round2(state.gpsMiles);
+}
+
+function currentLiveFare() {
+  return state.status === 'idle' ? 0 : calculateFare(currentLiveMiles());
 }
 
 function bindEvents() {
@@ -248,11 +271,7 @@ function bindEvents() {
   document.getElementById('btn-pause')?.addEventListener('click', pauseJourney);
   document.getElementById('btn-resume')?.addEventListener('click', resumeJourney);
   document.getElementById('btn-stop')?.addEventListener('click', stopJourney);
-  document
-    .getElementById('btn-open-full')
-    ?.addEventListener('click', () => {
-      window.open(window.location.href, '_blank');
-    });
+  bindOpenFull();
 
   const manualStart = document.getElementById('manual-start');
   const manualEnd = document.getElementById('manual-end');
@@ -261,7 +280,7 @@ function bindEvents() {
       const s = parseFloat(manualStart.value);
       const e = parseFloat(manualEnd.value);
       const el = document.getElementById('manual-preview');
-      if (!Number.isFinite(s) || !Number.isFinite(e) || e < s) {
+      if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) {
         el.textContent =
           Number.isFinite(s) && Number.isFinite(e)
             ? 'End mileage must be greater than start mileage.'
@@ -278,14 +297,75 @@ function bindEvents() {
   }
 }
 
+function bindOpenFull() {
+  document
+    .getElementById('btn-open-full')
+    ?.addEventListener('click', () => {
+      window.open(window.location.href, '_blank');
+    });
+}
+
+function persistTrip() {
+  if (state.status === 'idle') return;
+  saveActiveTrip({
+    status: state.status,
+    startedAt: state.startedAt,
+    gpsMiles: state.gpsMiles,
+    positionCount: state.positionCount,
+    lastPoint: state.tracker.getLastPoint(),
+  });
+}
+
+function restoreTrip() {
+  const trip = loadActiveTrip();
+  if (!trip) return;
+  state.status = trip.status;
+  state.startedAt = trip.startedAt;
+  state.gpsMiles = trip.gpsMiles;
+  state.positionCount = trip.positionCount;
+  state.tracker = makeDistanceTracker(trip.gpsMiles, trip.lastPoint);
+  if (state.status === 'running') {
+    requestGps();
+    keepScreenAwake();
+  }
+}
+
+// Phones stop GPS for web pages once the screen locks, so hold it on while a
+// journey runs. Browsers without wake lock support simply carry on without it.
+async function keepScreenAwake() {
+  if (state.wakeLock || !navigator.wakeLock || document.visibilityState !== 'visible') return;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    if (state.status !== 'running' || state.wakeLock) {
+      lock.release().catch(() => {});
+      return;
+    }
+    state.wakeLock = lock;
+    lock.addEventListener('release', () => {
+      if (state.wakeLock === lock) state.wakeLock = null;
+    });
+  } catch {
+    // refused (e.g. low battery) - tracking still works while the screen is on
+  }
+}
+
+function letScreenSleep() {
+  state.wakeLock?.release().catch(() => {});
+  state.wakeLock = null;
+}
+
 function startJourney() {
   state.status = 'running';
   state.gpsMiles = 0;
   state.gpsError = null;
+  state.gpsDetail = '';
+  state.weakSignal = false;
   state.positionCount = 0;
   state.tracker = makeDistanceTracker();
   state.startedAt = new Date().toISOString();
   requestGps();
+  keepScreenAwake();
+  persistTrip();
   render();
 }
 
@@ -293,6 +373,9 @@ function pauseJourney() {
   if (state.status !== 'running') return;
   state.status = 'paused';
   stopGpsWatch();
+  letScreenSleep();
+  state.tracker.breakSegment();
+  persistTrip();
   render();
 }
 
@@ -300,16 +383,27 @@ function resumeJourney() {
   if (state.status !== 'paused') return;
   state.status = 'running';
   state.gpsError = null;
+  state.gpsDetail = '';
   requestGps();
+  keepScreenAwake();
+  persistTrip();
   render();
 }
 
 function stopJourney() {
   if (state.status === 'idle') return;
   stopGpsWatch();
+  letScreenSleep();
 
   const miles = currentLiveMiles();
-  if (miles <= 0) {
+  const fare = calculateFare(miles);
+  if (
+    miles <= 0 &&
+    !window.confirm(
+      `No distance was recorded. Save this journey at the ${formatFare(fare)} minimum fare?\n\nCancel discards it.`
+    )
+  ) {
+    clearActiveTrip();
     state.status = 'idle';
     state.startedAt = null;
     render();
@@ -322,10 +416,11 @@ function stopJourney() {
     start: 0,
     end: round2(miles),
     miles: round2(miles),
-    fare: calculateFare(miles),
-    source: state.gpsError ? 'manual' : 'gps',
+    fare,
+    source: state.positionCount > 0 ? 'gps' : 'manual',
   });
   saveJourneys(state.journeys);
+  clearActiveTrip();
 
   state.status = 'idle';
   state.startedAt = null;
@@ -398,7 +493,6 @@ function requestGps() {
   // recovery retry keeps the watch alive when the user returns to the app.
   state.watchId = navigator.geolocation.watchPosition(
     (pos) => {
-      const first = state.positionCount === 0;
       state.positionCount += 1;
       state.gpsError = null;
       state.gpsDetail = '';
@@ -408,19 +502,18 @@ function requestGps() {
       state.tracker.add({
         lat: pos.coords.latitude,
         lon: pos.coords.longitude,
+        accuracy: pos.coords.accuracy,
       });
+      state.weakSignal = !isAccurateEnough(pos.coords.accuracy);
       state.gpsMiles = state.tracker.getTotal();
-      if (first) {
-        render();
-      } else {
-        updateLiveReadout();
-      }
+      persistTrip();
+      updateLiveReadout();
     },
     (err) => {
       const wasConnected = state.positionCount > 0;
       state.gpsError = err?.code ?? true;
       state.gpsDetail = err?.message ? `Detail: ${err.message}` : '';
-      render();
+      updateLiveReadout();
       if (wasConnected && err?.code === 3) {
         // Stall on an established watch: clear and re-watch instead of
         // leaving a silently dead watch running forever.
@@ -443,7 +536,7 @@ function requestGps() {
         if (state.positionCount === 0 && state.status === 'running') {
           state.gpsError = err?.code ?? true;
           state.gpsDetail = err?.message ? `Detail: ${err.message}` : '';
-          render();
+          updateLiveReadout();
         }
       },
       options
@@ -462,8 +555,18 @@ function updateLiveReadout() {
   const miles = currentLiveMiles();
   const fareEl = document.getElementById('live-fare');
   const milesEl = document.getElementById('live-miles');
-  if (fareEl) fareEl.textContent = formatFare(calculateFare(miles));
+  if (fareEl) fareEl.textContent = formatFare(currentLiveFare());
   if (milesEl) milesEl.textContent = formatMiles(miles);
+
+  // Redraw only the GPS message, and only when it changes, so typed mileage,
+  // the open tab and the button being tapped are left alone.
+  const box = app.querySelector('.live-box');
+  const content = liveBoxContent();
+  if (box && box.dataset.content !== content) {
+    box.dataset.content = content;
+    box.innerHTML = content;
+    bindOpenFull();
+  }
 }
 
 function switchToTab(name) {
@@ -471,4 +574,11 @@ function switchToTab(name) {
   if (tab) tab.click();
 }
 
+window.addEventListener('pagehide', persistTrip);
+document.addEventListener('visibilitychange', () => {
+  // The browser drops the wake lock whenever the page is hidden.
+  if (document.visibilityState === 'visible' && state.status === 'running') keepScreenAwake();
+});
+
+restoreTrip();
 render();

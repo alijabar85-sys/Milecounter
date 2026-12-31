@@ -19,9 +19,18 @@ export function haversineMiles(a, b) {
 // would otherwise accumulate phantom miles while the vehicle is parked.
 const MIN_STEP_MILES = 0.0031; // ~5 metres
 
-export function makeDistanceTracker() {
-  let total = 0;
-  let last = null;
+// Fixes vaguer than this are ignored: they can sit miles from the vehicle.
+// The next good fix is measured from the last good one, so no distance is lost.
+export const MAX_ACCURACY_METRES = 50;
+const METRES_PER_MILE = 1609.344;
+
+export function isAccurateEnough(accuracy) {
+  return !Number.isFinite(accuracy) || accuracy <= MAX_ACCURACY_METRES;
+}
+
+export function makeDistanceTracker(initialTotal = 0, initialPoint = null) {
+  let total = initialTotal;
+  let last = initialPoint;
 
   return {
     add(point) {
@@ -29,11 +38,16 @@ export function makeDistanceTracker() {
         Number.isFinite(point?.lat) &&
         Number.isFinite(point?.lon) &&
         Math.abs(point.lat) <= 90 &&
-        Math.abs(point.lon) <= 180
+        Math.abs(point.lon) <= 180 &&
+        isAccurateEnough(point.accuracy)
       ) {
         if (last) {
           const step = haversineMiles(last, point);
-          if (step >= MIN_STEP_MILES) {
+          // A move smaller than the fix's own error margin may just be scatter.
+          const margin = Number.isFinite(point.accuracy)
+            ? point.accuracy / METRES_PER_MILE
+            : 0;
+          if (step >= Math.max(MIN_STEP_MILES, margin)) {
             total += step;
             last = point;
           }
@@ -45,6 +59,14 @@ export function makeDistanceTracker() {
     },
     getTotal() {
       return total;
+    },
+    getLastPoint() {
+      return last;
+    },
+    // Forget the last position so the next fix starts a new segment, leaving
+    // out anything driven in between (e.g. while the journey was paused).
+    breakSegment() {
+      last = null;
     },
   };
 }

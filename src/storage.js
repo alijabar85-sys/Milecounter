@@ -1,13 +1,51 @@
 const STORAGE_KEY = 'milecounter.journeys.v1';
+const DAMAGED_KEY = 'milecounter.journeys.v1.damaged';
+const ACTIVE_KEY = 'milecounter.active.v1';
 
+// After a longer gap than this, a restored journey comes back paused.
+const MAX_RUNNING_GAP_MS = 2 * 60 * 1000;
+
+function isValidDate(value) {
+  return typeof value === 'string' && !Number.isNaN(Date.parse(value));
+}
+
+function isValidJourney(j) {
+  return (
+    isValidDate(j?.date) &&
+    [j.start, j.end, j.miles, j.fare].every((n) => Number.isFinite(n))
+  );
+}
+
+// Damaged records are skipped, with the original data kept under DAMAGED_KEY
+// because the next save overwrites the main list.
 export function loadJourneys() {
+  let raw = null;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    const data = raw ? JSON.parse(raw) : [];
-    return Array.isArray(data) ? data : [];
+    raw = localStorage.getItem(STORAGE_KEY);
   } catch {
     return [];
   }
+  if (!raw) return [];
+
+  let journeys = [];
+  let damaged = true;
+  try {
+    const data = JSON.parse(raw);
+    if (Array.isArray(data)) {
+      journeys = data.filter(isValidJourney);
+      damaged = journeys.length !== data.length;
+    }
+  } catch {
+    // unreadable - backed up below
+  }
+  if (damaged) {
+    try {
+      localStorage.setItem(DAMAGED_KEY, raw);
+    } catch {
+      // no room for a backup - still show the readable journeys
+    }
+  }
+  return journeys;
 }
 
 export function saveJourneys(journeys) {
@@ -15,6 +53,48 @@ export function saveJourneys(journeys) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(journeys));
   } catch {
     // storage unavailable (private mode) - app still works in memory
+  }
+}
+
+export function saveActiveTrip(trip, now = Date.now()) {
+  try {
+    localStorage.setItem(ACTIVE_KEY, JSON.stringify({ ...trip, savedAt: now }));
+  } catch {
+    // storage unavailable - the journey still works until the page closes
+  }
+}
+
+export function clearActiveTrip() {
+  try {
+    localStorage.removeItem(ACTIVE_KEY);
+  } catch {
+    // storage unavailable - nothing was saved
+  }
+}
+
+export function loadActiveTrip(now = Date.now()) {
+  try {
+    const trip = JSON.parse(localStorage.getItem(ACTIVE_KEY));
+    if (
+      !['running', 'paused'].includes(trip?.status) ||
+      !isValidDate(trip.startedAt) ||
+      !Number.isFinite(trip.gpsMiles) ||
+      trip.gpsMiles < 0
+    ) {
+      return null;
+    }
+    const gap = now - trip.savedAt;
+    const keepRunning =
+      trip.status === 'running' && gap >= 0 && gap <= MAX_RUNNING_GAP_MS;
+    return {
+      status: keepRunning ? 'running' : 'paused',
+      startedAt: trip.startedAt,
+      gpsMiles: trip.gpsMiles,
+      positionCount: Number.isFinite(trip.positionCount) ? trip.positionCount : 0,
+      lastPoint: keepRunning ? (trip.lastPoint ?? null) : null,
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -27,7 +107,7 @@ export function todayKey(date = new Date()) {
 
 export function dailySummary(journeys) {
   const key = todayKey();
-  const todays = journeys.filter((j) => j.date.startsWith(key));
+  const todays = journeys.filter((j) => todayKey(new Date(j.date)) === key);
   return {
     journeys: todays,
     count: todays.length,
