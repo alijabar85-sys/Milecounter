@@ -3,12 +3,23 @@
 Taxi mileage and fare tracker that runs in a phone's browser. Journeys are stored only on the device.
 
 - **Track:** measure a journey by GPS with Start, Pause, Resume and Stop, or type in meter readings.
-- **History:** every saved journey, with a button to delete it.
-- **Today:** journeys, miles and earnings for the current day.
+- **History:** every saved journey. Mark each one as cash or card, or delete it.
+- **Today:** today's journeys, totals for this week and month, and expenses.
+- **Settings:** fares, night rate, waiting time, backup and spreadsheet export.
+
+The app can be added to the Home Screen and opens without a signal. The Home Screen app may keep its own records, separate from Safari: use a backup to move them across.
 
 ## Fares
 
-£3.50 up to 0.80 miles, then £0.10 for each further 0.05 miles or part of it. The rates are at the top of `src/fare.js`.
+By default £3.50 up to 0.80 miles, then £0.10 for each further 0.05 miles or part of it. Drivers can change these in Settings; the defaults are in `src/fare.js`.
+
+- **Night rate** (off by default): used for journeys that start between the chosen times.
+- **Waiting time** (off by default): charged per completed minute, using a button during the journey. It ends by itself after 0.1 miles.
+- A journey keeps the fares it started with.
+
+## Backup
+
+**Save backup** makes a file with all records and fares. **Restore** adds missing records and never changes or removes existing ones.
 
 ## Development
 

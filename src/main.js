@@ -1,5 +1,5 @@
 import './style.css';
-import { calculateFare, formatFare, formatMiles } from './fare.js';
+import { calculateFare, formatFare, formatMiles, waitingCharge } from './fare.js';
 const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 import { makeDistanceTracker, isAccurateEnough } from './geo.js';
 import {
@@ -12,7 +12,26 @@ import {
   clearActiveTrip,
   dailySummary,
   formatDateTime,
+  loadExpenses,
+  saveExpenses,
+  loadLastBackup,
+  saveLastBackup,
+  periodStarts,
+  periodSummary,
+  todayKey,
 } from './storage.js';
+import { DEFAULT_SETTINGS, loadSettings, ratesFor, saveSettings, validSettings } from './settings.js';
+import { addMissing, buildBackup, buildCsv, parseBackup } from './backup.js';
+import {
+  expensesCard,
+  journeyNotes,
+  paidByButtons,
+  periodCard,
+  settingsPanel,
+} from './panels.js';
+
+// Waiting ends by itself once the car has clearly driven off.
+const WAITING_END_MILES = 0.1;
 
 const app = document.querySelector('#app');
 
@@ -29,17 +48,28 @@ const state = {
   positionCount: 0,
   weakSignal: false,
   wakeLock: null,
+  expenses: loadExpenses(),
+  settings: loadSettings(),
+  rates: null, // fixed when a journey starts
+  waitingMs: 0,
+  waitingSince: null,
+  waitingFrom: 0, // miles when waiting began
+  waitingTimer: null,
+  shownDay: '',
 };
 
-// Journeys known to have reached storage; see mergeJourneys.
-const savedIds = new Set(state.journeys.map((j) => j.id));
+// Records known to have reached storage; see mergeJourneys.
+const savedIds = new Set([...state.journeys, ...state.expenses].map((item) => item.id));
+
+const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
 function render() {
-  const typedStart = document.getElementById('manual-start')?.value ?? '';
-  const typedEnd = document.getElementById('manual-end')?.value ?? '';
+  const typed = unsavedInputs();
   const daily = dailySummary(state.journeys);
   const running = state.status === 'running';
   const paused = state.status === 'paused';
+  const starts = periodStarts();
+  state.shownDay = todayKey();
 
   app.innerHTML = `
     <header class="app-header">
@@ -56,6 +86,7 @@ function render() {
       <button class="tab active" data-tab="track" role="tab" aria-selected="true">Track</button>
       <button class="tab" data-tab="history" role="tab" aria-selected="false">History</button>
       <button class="tab" data-tab="today" role="tab" aria-selected="false">Today</button>
+      <button class="tab" data-tab="settings" role="tab" aria-selected="false">Settings</button>
     </nav>
 
     <main>
@@ -64,6 +95,7 @@ function render() {
           <span class="card-label">Estimated fare</span>
           <span class="fare-value" id="live-fare">${formatFare(currentLiveFare())}</span>
           <span class="live-miles" id="live-miles">${formatMiles(currentLiveMiles())}</span>
+          <span class="live-extra" id="live-extra" ${liveExtra() ? '' : 'hidden'}>${liveExtra()}</span>
         </div>
 
         <div class="card status-card">
@@ -94,6 +126,11 @@ function render() {
               Stop
             </button>
           </div>
+          ${
+            (running || paused) && state.rates.waitingPerMinute > 0
+              ? `<button id="btn-waiting" class="btn btn-waiting" aria-pressed="${state.waitingSince !== null}" ${running ? '' : 'disabled'}>${state.waitingSince === null ? 'Start waiting time' : 'End waiting time'}</button>`
+              : ''
+          }
         </div>
 
         <div class="card">
@@ -134,9 +171,10 @@ function render() {
                   <span class="journey-miles">${formatMiles(j.miles)}</span>
                 </div>
                 <div class="journey-meta">
-                  <span>${j.source === 'gps' ? 'GPS tracked' : 'Manual entry'}</span>
+                  <span>${journeyNotes(j)}</span>
                   <button class="btn-delete" data-delete="${state.journeys.indexOf(j)}" aria-label="Delete journey ${formatDateTime(j.date)}, ${formatFare(j.fare)}">Delete</button>
                 </div>
+                ${paidByButtons(j, state.journeys.indexOf(j))}
               </li>`
                 )
                 .join('')}</ul>`
@@ -158,6 +196,8 @@ function render() {
             <span class="stat-value">${formatFare(daily.totalFare)}</span>
           </div>
         </div>
+        ${periodCard('This week', periodSummary(state.journeys, state.expenses, starts.week))}
+        ${periodCard('This month', periodSummary(state.journeys, state.expenses, starts.month))}
         ${
           daily.journeys.length === 0
             ? `<div class="card empty"><h2>Nothing yet today</h2><p>Your daily summary builds up as you complete journeys.</p></div>`
@@ -177,19 +217,47 @@ function render() {
                 )
                 .join('')}</ul>`
         }
+        ${expensesCard(state.expenses, starts.lastMonth)}
+      </section>
+
+      <section id="panel-settings" class="panel" role="tabpanel">
+        ${settingsPanel(state.settings, loadLastBackup())}
       </section>
     </main>
   `;
 
   bindEvents();
 
-  // Keep a half-typed manual entry when Start, Pause etc. redraw the page.
-  if (typedStart || typedEnd) {
-    const manualStart = document.getElementById('manual-start');
-    manualStart.value = typedStart;
-    document.getElementById('manual-end').value = typedEnd;
-    manualStart.dispatchEvent(new Event('input'));
-  }
+  // Keep half-typed values when Start, Pause etc. redraw the page.
+  typed.forEach(({ id, value, checked }) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.value = value;
+    el.checked = checked;
+    if (id.startsWith('manual-')) el.dispatchEvent(new Event('input'));
+  });
+}
+
+const isUnsaved = (el) =>
+  el.type === 'checkbox'
+    ? el.checked !== el.defaultChecked
+    : el.tagName === 'SELECT'
+      ? el.selectedIndex > 0
+      : el.value !== el.defaultValue;
+
+function unsavedInputs() {
+  return [...app.querySelectorAll('input:not([type=file]), select')]
+    .filter(isUnsaved)
+    .map(({ id, value, checked }) => ({ id, value, checked }));
+}
+
+// Call before redrawing a form that has been saved or reset.
+function clearInputs(selector) {
+  app.querySelectorAll(selector).forEach((el) => {
+    if (el.tagName === 'SELECT') el.selectedIndex = 0;
+    else if (el.type === 'checkbox') el.checked = el.defaultChecked;
+    else el.value = el.defaultValue;
+  });
 }
 
 function liveBoxContent() {
@@ -258,7 +326,31 @@ function currentLiveMiles() {
 }
 
 function currentLiveFare() {
-  return state.status === 'idle' ? 0 : calculateFare(currentLiveMiles());
+  if (state.status === 'idle') return 0;
+  return round2(calculateFare(currentLiveMiles(), state.rates) + currentWaiting().amount);
+}
+
+function waitingMs() {
+  const current = state.waitingSince === null ? 0 : Math.max(0, Date.now() - state.waitingSince);
+  return state.waitingMs + current;
+}
+
+function currentWaiting() {
+  return waitingCharge(waitingMs(), state.rates.waitingPerMinute);
+}
+
+function liveExtra() {
+  if (state.status === 'idle') return '';
+  const seconds = Math.floor(waitingMs() / 1000);
+  const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  return [
+    state.rates.night ? 'Night rate' : '',
+    seconds > 0 || state.waitingSince !== null
+      ? `Waiting ${clock} (${formatFare(currentWaiting().amount)})`
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 function bindEvents() {
@@ -284,6 +376,24 @@ function bindEvents() {
     button.addEventListener('click', () => deleteJourney(Number(button.dataset.delete)));
   });
 
+  app.querySelectorAll('[data-paid]').forEach((button) => {
+    button.addEventListener('click', () =>
+      setPaidBy(Number(button.dataset.index), button.dataset.paid)
+    );
+  });
+  app.querySelectorAll('[data-delete-expense]').forEach((button) => {
+    button.addEventListener('click', () => deleteExpense(Number(button.dataset.deleteExpense)));
+  });
+  const onClick = (id, handler) => document.getElementById(id)?.addEventListener('click', handler);
+  onClick('btn-waiting', toggleWaiting);
+  onClick('btn-save-expense', saveExpense);
+  onClick('btn-save-settings', saveFareSettings);
+  onClick('btn-reset-settings', resetFareSettings);
+  onClick('btn-backup', saveBackupFile);
+  onClick('btn-csv', exportCsv);
+  onClick('btn-restore', () => document.getElementById('restore-file').click());
+  document.getElementById('restore-file').addEventListener('change', restoreBackup);
+
   const manualStart = document.getElementById('manual-start');
   const manualEnd = document.getElementById('manual-end');
   if (manualStart && manualEnd) {
@@ -298,7 +408,7 @@ function bindEvents() {
             : 'Fare preview appears when both fields are filled.';
         return;
       }
-      el.textContent = `${formatMiles(e - s)} — estimated ${formatFare(calculateFare(e - s))}`;
+      el.textContent = `${formatMiles(e - s)} — estimated ${formatFare(calculateFare(e - s, ratesFor(state.settings)))}`;
     };
     manualStart.addEventListener('input', preview);
     manualEnd.addEventListener('input', preview);
@@ -337,10 +447,195 @@ function deleteJourney(index) {
   renderKeepingTab();
 }
 
-function refreshJourneys() {
-  const before = JSON.stringify(state.journeys);
+function setPaidBy(index, way) {
+  const { id } = state.journeys[index];
   syncJourneys();
-  if (JSON.stringify(state.journeys) !== before) renderKeepingTab();
+  state.journeys = state.journeys.map((j) => {
+    if (j.id !== id) return j;
+    const { paidBy, ...rest } = j;
+    return paidBy === way ? rest : { ...rest, paidBy: way }; // tap again to clear
+  });
+  persistJourneys();
+  renderKeepingTab();
+}
+
+function persistExpenses() {
+  if (saveExpenses(state.expenses)) state.expenses.forEach((e) => savedIds.add(e.id));
+}
+
+function syncExpenses() {
+  const stored = loadExpenses();
+  state.expenses = mergeJourneys(state.expenses, stored, savedIds);
+  stored.forEach((e) => savedIds.add(e.id));
+}
+
+function showMessage(id, message) {
+  const el = document.getElementById(id);
+  el.textContent = message;
+  el.hidden = false;
+}
+
+function saveExpense() {
+  document.getElementById('expense-error').hidden = true;
+  const amount = round2(parseFloat(document.getElementById('expense-amount').value));
+  const category = document.getElementById('expense-category').value;
+  const day = document.getElementById('expense-date').value;
+  if (!(amount > 0)) {
+    showMessage('expense-error', 'Enter an amount above £0.');
+    return;
+  }
+  if (!day || day > todayKey()) {
+    showMessage('expense-error', 'Choose a date that is not in the future.');
+    return;
+  }
+  syncExpenses();
+  // Midday keeps the expense on the chosen day whatever the clocks do.
+  state.expenses.push({ id: newId(), date: new Date(`${day}T12:00:00`).toISOString(), amount, category });
+  state.expenses.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+  persistExpenses();
+  clearInputs('#panel-today input, #panel-today select');
+  renderKeepingTab();
+}
+
+function deleteExpense(index) {
+  const { id, amount, category } = state.expenses[index];
+  if (!window.confirm(`Delete the ${formatFare(amount)} ${category} expense? This cannot be undone.`)) return;
+  syncExpenses();
+  state.expenses = state.expenses.filter((e) => e.id !== id);
+  persistExpenses();
+  renderKeepingTab();
+}
+
+function applySettings(settings) {
+  state.settings = settings;
+  const saved = saveSettings(settings);
+  clearInputs('#panel-settings input:not([type=file])');
+  renderKeepingTab();
+  if (saved) showMessage('settings-saved', 'Fares saved.');
+  else showMessage('settings-error', 'These fares could not be saved and will be lost when the app closes.');
+}
+
+function saveFareSettings() {
+  document.getElementById('settings-error').hidden = true;
+  document.getElementById('settings-saved').hidden = true;
+  const input = Object.fromEntries(
+    Object.keys(DEFAULT_SETTINGS).map((name) => {
+      const el = document.getElementById(`set-${name}`);
+      const value =
+        el.type === 'checkbox' ? el.checked : el.type === 'number' ? parseFloat(el.value) : el.value;
+      return [name, value];
+    })
+  );
+  const settings = validSettings(input);
+  if (!settings) {
+    showMessage(
+      'settings-error',
+      'Check the fares. Every box needs a number, "For every (miles)" must be at least 0.01, and the night times must be different.'
+    );
+    return;
+  }
+  applySettings(settings);
+}
+
+function resetFareSettings() {
+  if (window.confirm('Go back to the standard fares, with no night rate or waiting charge?')) {
+    applySettings({ ...DEFAULT_SETTINGS });
+  }
+}
+
+// iPhones offer the share sheet (Save to Files, Mail...); others download.
+// Resolves to false when the person cancels.
+async function giveFile(name, type, content) {
+  const file = new File([content], name, { type });
+  if (navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file] });
+      return true;
+    } catch (err) {
+      if (err?.name === 'AbortError') return false;
+      // sharing refused - download instead
+    }
+  }
+  const url = URL.createObjectURL(file);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  return true;
+}
+
+async function saveBackupFile() {
+  refreshRecords();
+  const done = await giveFile(
+    `milecounter-backup-${todayKey()}.json`,
+    'application/json',
+    buildBackup(state)
+  );
+  if (!done) return;
+  saveLastBackup();
+  renderKeepingTab();
+  showMessage('backup-done', 'Backup file created. Check that it is saved somewhere safe.');
+}
+
+async function exportCsv() {
+  refreshRecords();
+  await giveFile(`milecounter-${todayKey()}.csv`, 'text/csv', buildCsv(state));
+}
+
+async function restoreBackup(event) {
+  const [file] = event.target.files;
+  if (!file) return;
+  let text = '';
+  try {
+    text = await file.text();
+  } catch {
+    // unreadable - reported below
+  }
+  event.target.value = '';
+  const backup = parseBackup(text);
+  if (!backup) {
+    showMessage('backup-error', 'That file is not a MileCounter backup. Nothing was changed.');
+    return;
+  }
+  syncJourneys();
+  syncExpenses();
+  const journeys = addMissing(state.journeys, backup.journeys);
+  const expenses = addMissing(state.expenses, backup.expenses);
+  const count = `${journeys.added} journeys and ${expenses.added} expenses`;
+  if (
+    journeys.added + expenses.added > 0 &&
+    window.confirm(`Add ${count} from this backup? Records already on this phone are kept.`)
+  ) {
+    state.journeys = journeys.all;
+    state.expenses = expenses.all;
+    persistJourneys();
+    persistExpenses();
+    renderKeepingTab();
+    showMessage('backup-done', `Added ${count}.`);
+  } else if (journeys.added + expenses.added === 0) {
+    showMessage('backup-done', 'Everything in this backup is already on this phone.');
+  }
+  if (
+    backup.settings &&
+    JSON.stringify(backup.settings) !== JSON.stringify(state.settings) &&
+    window.confirm('This backup has different fares. Use the fares from the backup?')
+  ) {
+    applySettings(backup.settings);
+  }
+}
+
+// Picks up changes made in another tab.
+function refreshRecords() {
+  const snapshot = () => JSON.stringify([state.journeys, state.expenses, state.settings]);
+  const before = snapshot();
+  syncJourneys();
+  syncExpenses();
+  state.settings = loadSettings();
+  // A new day also changes Today's totals when the app was left open.
+  if (snapshot() !== before || state.shownDay !== todayKey()) renderKeepingTab();
 }
 
 function renderKeepingTab() {
@@ -367,6 +662,10 @@ function persistTrip() {
     gpsMiles: state.gpsMiles,
     positionCount: state.positionCount,
     lastPoint: state.tracker.getLastPoint(),
+    rates: state.rates,
+    waitingMs: state.waitingMs,
+    waitingSince: state.waitingSince,
+    waitingFrom: state.waitingFrom,
   });
 }
 
@@ -378,6 +677,11 @@ function restoreTrip() {
   state.gpsMiles = trip.gpsMiles;
   state.positionCount = trip.positionCount;
   state.tracker = makeDistanceTracker(trip.gpsMiles, trip.lastPoint);
+  state.rates = trip.rates ?? ratesFor(state.settings, new Date(trip.startedAt));
+  state.waitingMs = trip.waitingMs;
+  state.waitingSince = trip.waitingSince;
+  state.waitingFrom = trip.waitingFrom;
+  runWaitingTimer();
   if (state.status === 'running') {
     requestGps();
     keepScreenAwake();
@@ -408,6 +712,34 @@ function letScreenSleep() {
   state.wakeLock = null;
 }
 
+function runWaitingTimer() {
+  clearInterval(state.waitingTimer);
+  if (state.waitingSince === null) return;
+  state.waitingTimer = setInterval(() => {
+    updateLiveReadout();
+    if (Math.floor(waitingMs() / 1000) % 10 === 0) persistTrip();
+  }, 1000);
+}
+
+function endWaiting() {
+  state.waitingMs = waitingMs();
+  state.waitingSince = null;
+  runWaitingTimer();
+}
+
+function toggleWaiting() {
+  if (state.status !== 'running') return;
+  if (state.waitingSince === null) {
+    state.waitingSince = Date.now();
+    state.waitingFrom = state.gpsMiles;
+    runWaitingTimer();
+  } else {
+    endWaiting();
+  }
+  persistTrip();
+  renderKeepingTab();
+}
+
 function startJourney() {
   state.status = 'running';
   state.gpsMiles = 0;
@@ -417,6 +749,9 @@ function startJourney() {
   state.positionCount = 0;
   state.tracker = makeDistanceTracker();
   state.startedAt = new Date().toISOString();
+  state.rates = ratesFor(state.settings);
+  state.waitingMs = 0;
+  state.waitingSince = null;
   requestGps();
   keepScreenAwake();
   persistTrip();
@@ -426,6 +761,7 @@ function startJourney() {
 function pauseJourney() {
   if (state.status !== 'running') return;
   state.status = 'paused';
+  endWaiting();
   stopGpsWatch();
   letScreenSleep();
   state.tracker.breakSegment();
@@ -448,13 +784,15 @@ function stopJourney() {
   if (state.status === 'idle') return;
   stopGpsWatch();
   letScreenSleep();
+  endWaiting();
 
   const miles = currentLiveMiles();
-  const fare = calculateFare(miles);
+  const waiting = currentWaiting();
+  const fare = currentLiveFare();
   if (
     miles <= 0 &&
     !window.confirm(
-      `No distance was recorded. Save this journey at the ${formatFare(fare)} minimum fare?\n\nCancel discards it.`
+      `No distance was recorded. Save this journey at the ${formatFare(fare)} ${waiting.amount > 0 ? 'fare including waiting' : 'minimum fare'}?\n\nCancel discards it.`
     )
   ) {
     clearActiveTrip();
@@ -466,13 +804,15 @@ function stopJourney() {
 
   syncJourneys();
   state.journeys.unshift({
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    id: newId(),
     date: state.startedAt ?? new Date().toISOString(),
     start: 0,
     end: round2(miles),
     miles: round2(miles),
     fare,
     source: state.positionCount > 0 ? 'gps' : 'manual',
+    ...(state.rates.night && { night: true }),
+    ...(waiting.amount > 0 && { waitingMinutes: waiting.minutes, waitingFare: waiting.amount }),
   });
   persistJourneys();
   clearActiveTrip();
@@ -511,15 +851,17 @@ function saveManualJourney() {
   }
 
   const miles = round2(end - start);
+  const rates = ratesFor(state.settings);
   syncJourneys();
   state.journeys.unshift({
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    id: newId(),
     date: new Date().toISOString(),
     start: round2(start),
     end: round2(end),
     miles,
-    fare: calculateFare(miles),
+    fare: calculateFare(miles, rates),
     source: 'manual',
+    ...(rates.night && { night: true }),
   });
   persistJourneys();
 
@@ -562,6 +904,13 @@ function requestGps() {
       });
       state.weakSignal = !isAccurateEnough(pos.coords.accuracy);
       state.gpsMiles = state.tracker.getTotal();
+      if (
+        state.waitingSince !== null &&
+        state.gpsMiles - state.waitingFrom > WAITING_END_MILES
+      ) {
+        endWaiting();
+        renderKeepingTab();
+      }
       persistTrip();
       updateLiveReadout();
     },
@@ -613,6 +962,11 @@ function updateLiveReadout() {
   const milesEl = document.getElementById('live-miles');
   if (fareEl) fareEl.textContent = formatFare(currentLiveFare());
   if (milesEl) milesEl.textContent = formatMiles(miles);
+  const extraEl = document.getElementById('live-extra');
+  if (extraEl) {
+    extraEl.textContent = liveExtra();
+    extraEl.hidden = !extraEl.textContent;
+  }
 
   // Redraw only the GPS message, and only when it changes, so typed mileage,
   // the open tab and the button being tapped are left alone.
@@ -632,12 +986,17 @@ function switchToTab(name) {
 
 window.addEventListener('pagehide', persistTrip);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') refreshJourneys();
+  if (document.visibilityState === 'visible') refreshRecords();
   // The browser drops the wake lock whenever the page is hidden.
   if (document.visibilityState === 'visible' && state.status === 'running') keepScreenAwake();
 });
 
-window.addEventListener('storage', refreshJourneys);
+window.addEventListener('storage', refreshRecords);
 
 restoreTrip();
 render();
+
+// Lets the app open without a signal once it has been visited.
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch(() => {});
+}
