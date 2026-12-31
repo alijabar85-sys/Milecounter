@@ -3,7 +3,7 @@
 Taxi mileage and fare tracker that runs in a phone's browser. Journeys are stored only on the device.
 
 - **Track:** measure a journey by GPS with Start, Pause, Resume and Stop, or type in meter readings.
-- **History:** every saved journey.
+- **History:** every saved journey, with a button to delete it.
 - **Today:** journeys, miles and earnings for the current day.
 
 ## Fares

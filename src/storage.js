@@ -51,8 +51,10 @@ export function loadJourneys() {
 export function saveJourneys(journeys) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(journeys));
+    return true;
   } catch {
     // storage unavailable (private mode) - app still works in memory
+    return false;
   }
 }
 

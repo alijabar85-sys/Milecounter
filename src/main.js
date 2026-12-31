@@ -40,6 +40,9 @@ const state = {
   paymentNotice: '',
 };
 
+// Journeys known to have reached storage; see mergeJourneys.
+const savedIds = new Set(state.journeys.map((j) => j.id));
+
 function render() {
   const typedStart = document.getElementById('manual-start')?.value ?? '';
   const typedEnd = document.getElementById('manual-end')?.value ?? '';
@@ -140,7 +143,10 @@ function render() {
                   <span>${j.end.toFixed(2)} mi</span>
                   <span class="journey-miles">${formatMiles(j.miles)}</span>
                 </div>
-                <div class="journey-meta">${j.source === 'gps' ? 'GPS tracked' : 'Manual entry'}</div>
+                <div class="journey-meta">
+                  <span>${j.source === 'gps' ? 'GPS tracked' : 'Manual entry'}</span>
+                  <button class="btn-delete" data-delete="${state.journeys.indexOf(j)}" aria-label="Delete journey ${formatDateTime(j.date)}, ${formatFare(j.fare)}">Delete</button>
+                </div>
                 ${paymentContent(j)}
               </li>`
                 )
@@ -312,6 +318,9 @@ function bindEvents() {
   app.querySelectorAll('[data-pay]').forEach((button) => {
     button.addEventListener('click', () => takeCardPayment(Number(button.dataset.pay)));
   });
+  app.querySelectorAll('[data-delete]').forEach((button) => {
+    button.addEventListener('click', () => deleteJourney(Number(button.dataset.delete)));
+  });
   document.getElementById('btn-save-key').addEventListener('click', saveSumUpKey);
 
   const manualStart = document.getElementById('manual-start');
@@ -383,7 +392,7 @@ function takeCardPayment(index) {
 
   const ref = `mc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   state.journeys = state.journeys.map((j) => (j === journey ? startPayment(j, ref) : j));
-  saveJourneys(state.journeys);
+  persistJourneys();
   state.paymentNotice = '';
   renderKeepingTab();
   window.location.href = buildPaymentUrl({
@@ -413,7 +422,7 @@ function handlePaymentReturn() {
   const updated = applyPaymentResult(state.journeys, result);
   if (updated) {
     state.journeys = updated;
-    saveJourneys(state.journeys);
+    persistJourneys();
   } else {
     state.paymentNotice =
       'SumUp sent a payment result that does not match a journey here. Check the SumUp app.';
@@ -421,8 +430,37 @@ function handlePaymentReturn() {
   return true;
 }
 
+function persistJourneys() {
+  if (saveJourneys(state.journeys)) state.journeys.forEach((j) => savedIds.add(j.id));
+}
+
 function syncJourneys() {
-  state.journeys = mergeJourneys(state.journeys, loadJourneys());
+  const stored = loadJourneys();
+  state.journeys = mergeJourneys(state.journeys, stored, savedIds);
+  stored.forEach((j) => savedIds.add(j.id));
+}
+
+function deleteJourney(index) {
+  const { id } = state.journeys[index];
+  syncJourneys(); // a payment may have finished in another tab
+  const journey = state.journeys.find((j) => j.id === id);
+  if (!journey) {
+    renderKeepingTab();
+    return;
+  }
+  const warning = {
+    paid: '\n\nIt was paid by card. Deleting it here does not refund the customer.',
+    pending: '\n\nA card payment was started for it. Check the result in the SumUp app first.',
+  }[journey.payment?.status];
+  if (
+    window.confirm(
+      `Delete the ${formatFare(journey.fare)} journey from ${formatDateTime(journey.date)}? This cannot be undone.${warning ?? ''}`
+    )
+  ) {
+    state.journeys = state.journeys.filter((j) => j !== journey);
+    persistJourneys();
+  }
+  renderKeepingTab();
 }
 
 function refreshJourneys() {
@@ -562,7 +600,7 @@ function stopJourney() {
     fare,
     source: state.positionCount > 0 ? 'gps' : 'manual',
   });
-  saveJourneys(state.journeys);
+  persistJourneys();
   clearActiveTrip();
 
   state.status = 'idle';
@@ -609,7 +647,7 @@ function saveManualJourney() {
     fare: calculateFare(miles),
     source: 'manual',
   });
-  saveJourneys(state.journeys);
+  persistJourneys();
 
   startInput.value = '';
   endInput.value = '';
