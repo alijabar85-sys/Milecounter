@@ -10,6 +10,15 @@ Taxi mileage and fare tracker that runs in a phone's browser. Journeys are store
 
 £3.50 up to 0.80 miles, then £0.10 for each further 0.05 miles or part of it. The rates are at the top of `src/fare.js`.
 
+## Card payments (SumUp Air, iPhone)
+
+1. Log in to the SumUp app and connect the Air reader there.
+2. Open MileCounter in a Safari tab, not from a Home Screen icon.
+3. In **History**, open **Card payments (SumUp)** and save your affiliate key. It is stored only on that phone; never commit it.
+4. Tap **Take card payment** on a journey. The SumUp app opens with the fare filled in and returns to Safari with the result.
+
+"Paid by card" is what the SumUp app reported. The SumUp app is the record of what was actually paid.
+
 ## Development
 
 ```sh
