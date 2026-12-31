@@ -100,8 +100,9 @@ export function applyPaymentResult(journeys, result) {
 }
 
 // SumUp may return to a new tab, so another tab can hold newer records.
-// Stored records win; ones that never reached storage are kept.
-export function mergeJourneys(inMemory, stored) {
+// Stored records win. Ones missing from storage were deleted in another tab if
+// they had been saved before (savedIds); otherwise they never got there: keep.
+export function mergeJourneys(inMemory, stored, savedIds = new Set()) {
   const ids = new Set(stored.map((j) => j.id));
-  return [...inMemory.filter((j) => !ids.has(j.id)), ...stored];
+  return [...inMemory.filter((j) => !ids.has(j.id) && !savedIds.has(j.id)), ...stored];
 }

@@ -414,6 +414,9 @@ body {
 }
 
 .journey-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   margin-top: 6px;
   font-size: 12px;
   text-transform: uppercase;
@@ -439,6 +442,19 @@ body {
   font-weight: 800;
   color: var(--text-strong);
   font-variant-numeric: tabular-nums;
+}
+
+.btn-delete {
+  min-height: 44px;
+  margin: -14px -10px;
+  padding: 0 10px;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--danger);
+  background: none;
+  border: none;
+  cursor: pointer;
 }
 
 .btn-pay {

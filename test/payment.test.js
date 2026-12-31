@@ -53,3 +53,8 @@ test('merging tabs keeps stored updates and unsaved journeys', () => {
   const paid = { ...journey('a'), payment: { status: 'paid' } };
   assert.deepEqual(mergeJourneys([journey('b'), journey('a')], [paid]), [journey('b'), paid]);
 });
+
+test('merging tabs drops journeys deleted elsewhere', () => {
+  const list = [journey('new'), journey('a'), journey('b')];
+  assert.deepEqual(mergeJourneys(list, [journey('b')], new Set(['a', 'b'])), [journey('new'), journey('b')]);
+});
