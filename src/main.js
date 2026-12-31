@@ -4,6 +4,8 @@ const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 import { makeDistanceTracker, isAccurateEnough } from './geo.js';
 import {
   loadJourneys,
+  mergeJourneys,
+  removeSumUpData,
   saveJourneys,
   loadActiveTrip,
   saveActiveTrip,
@@ -11,21 +13,11 @@ import {
   dailySummary,
   formatDateTime,
 } from './storage.js';
-import {
-  applyPaymentResult,
-  buildPaymentUrl,
-  loadAffiliateKey,
-  mergeJourneys,
-  readPaymentResult,
-  saveAffiliateKey,
-  startPayment,
-  withoutPaymentResult,
-} from './payment.js';
 
 const app = document.querySelector('#app');
 
 const state = {
-  journeys: loadJourneys(),
+  journeys: removeSumUpData(loadJourneys()),
   status: 'idle', // idle | running | paused
   startedAt: null,
   gpsMiles: 0,
@@ -37,7 +29,6 @@ const state = {
   positionCount: 0,
   weakSignal: false,
   wakeLock: null,
-  paymentNotice: '',
 };
 
 // Journeys known to have reached storage; see mergeJourneys.
@@ -125,7 +116,6 @@ function render() {
       </section>
 
       <section id="panel-history" class="panel" role="tabpanel">
-        <p class="error payment-notice" id="payment-notice" role="alert" ${state.paymentNotice ? '' : 'hidden'}>${state.paymentNotice}</p>
         ${
           state.journeys.length === 0
             ? `<div class="card empty"><h2>No journeys yet</h2><p>Completed journeys appear here.</p></div>`
@@ -147,20 +137,10 @@ function render() {
                   <span>${j.source === 'gps' ? 'GPS tracked' : 'Manual entry'}</span>
                   <button class="btn-delete" data-delete="${state.journeys.indexOf(j)}" aria-label="Delete journey ${formatDateTime(j.date)}, ${formatFare(j.fare)}">Delete</button>
                 </div>
-                ${paymentContent(j)}
               </li>`
                 )
                 .join('')}</ul>`
         }
-        <details class="card sumup-setup" id="sumup-setup">
-          <summary>Card payments (SumUp)</summary>
-          <p class="hint">Paste your SumUp affiliate key. It is stored only on this phone.</p>
-          <label class="field">
-            <span>Affiliate key ${loadAffiliateKey() ? '(saved)' : ''}</span>
-            <input id="sumup-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${loadAffiliateKey() ? 'Paste a new key to replace it' : 'Affiliate key'}" />
-          </label>
-          <button id="btn-save-key" class="btn btn-primary">Save key</button>
-        </details>
       </section>
 
       <section id="panel-today" class="panel" role="tabpanel">
@@ -210,21 +190,6 @@ function render() {
     document.getElementById('manual-end').value = typedEnd;
     manualStart.dispatchEvent(new Event('input'));
   }
-}
-
-function paymentContent(j) {
-  const status = j.payment?.status;
-  if (status === 'paid') {
-    return `<p class="payment-status paid">Paid by card${j.payment.txCode ? ` · ${j.payment.txCode}` : ''}</p>`;
-  }
-  const message = {
-    pending: 'Payment started — check the SumUp app for the result.',
-    failed: 'Card payment did not go through.',
-    invalidstate: 'SumUp was not ready. Open the SumUp app, check you are logged in, then try again.',
-  }[status];
-  return `
-    ${message ? `<p class="payment-status ${status}">${message}</p>` : ''}
-    <button class="btn btn-pay" data-pay="${state.journeys.indexOf(j)}">${message ? 'Try card payment again' : `Take card payment ${formatFare(j.fare)}`}</button>`;
 }
 
 function liveBoxContent() {
@@ -315,13 +280,9 @@ function bindEvents() {
   document.getElementById('btn-resume')?.addEventListener('click', resumeJourney);
   document.getElementById('btn-stop')?.addEventListener('click', stopJourney);
   bindOpenFull();
-  app.querySelectorAll('[data-pay]').forEach((button) => {
-    button.addEventListener('click', () => takeCardPayment(Number(button.dataset.pay)));
-  });
   app.querySelectorAll('[data-delete]').forEach((button) => {
     button.addEventListener('click', () => deleteJourney(Number(button.dataset.delete)));
   });
-  document.getElementById('btn-save-key').addEventListener('click', saveSumUpKey);
 
   const manualStart = document.getElementById('manual-start');
   const manualEnd = document.getElementById('manual-end');
@@ -347,89 +308,6 @@ function bindEvents() {
   }
 }
 
-function showPaymentNotice(message) {
-  state.paymentNotice = message;
-  const el = document.getElementById('payment-notice');
-  el.textContent = message;
-  el.hidden = !message;
-  if (message) el.scrollIntoView({ block: 'center' });
-}
-
-function takeCardPayment(index) {
-  const { id } = state.journeys[index];
-  syncJourneys(); // the payment may have been completed in another tab
-  const journey = state.journeys.find((j) => j.id === id);
-  if (!journey || journey.payment?.status === 'paid') {
-    renderKeepingTab();
-    return;
-  }
-
-  // SumUp returns to Safari, often in a new tab. A frame or Home Screen app
-  // has separate storage, and an active trip would end up running in two tabs.
-  if (inRestrictedFrame() || navigator.standalone) {
-    showPaymentNotice('Card payments only work when MileCounter is open in its own Safari tab.');
-    return;
-  }
-  if (state.status !== 'idle') {
-    showPaymentNotice('Stop the current journey before taking a card payment.');
-    return;
-  }
-  const affiliateKey = loadAffiliateKey();
-  if (!affiliateKey) {
-    showPaymentNotice('Add your SumUp affiliate key below first.');
-    document.getElementById('sumup-setup').open = true;
-    document.getElementById('sumup-key').focus();
-    return;
-  }
-  if (
-    journey.payment?.status === 'pending' &&
-    !window.confirm(
-      'A card payment was already started for this journey. Check in the SumUp app that it did not go through, or the customer could be charged twice.\n\nStart a new payment?'
-    )
-  ) {
-    return;
-  }
-
-  const ref = `mc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  state.journeys = state.journeys.map((j) => (j === journey ? startPayment(j, ref) : j));
-  persistJourneys();
-  state.paymentNotice = '';
-  renderKeepingTab();
-  window.location.href = buildPaymentUrl({
-    fare: journey.fare,
-    affiliateKey,
-    ref,
-    returnUrl: window.location.origin + window.location.pathname,
-  });
-}
-
-function saveSumUpKey() {
-  const key = document.getElementById('sumup-key').value.trim();
-  if (!key) {
-    showPaymentNotice('Paste your SumUp affiliate key first.');
-    return;
-  }
-  const saved = saveAffiliateKey(key);
-  state.paymentNotice = saved ? '' : 'The key could not be saved. Turn off Private Browsing and try again.';
-  renderKeepingTab();
-}
-
-// Handles the return from the SumUp app. True when there was a result to show.
-function handlePaymentReturn() {
-  const result = readPaymentResult(window.location.href);
-  if (!result) return false;
-  window.history.replaceState(null, '', withoutPaymentResult(window.location.href));
-  const updated = applyPaymentResult(state.journeys, result);
-  if (updated) {
-    state.journeys = updated;
-    persistJourneys();
-  } else {
-    state.paymentNotice =
-      'SumUp sent a payment result that does not match a journey here. Check the SumUp app.';
-  }
-  return true;
-}
-
 function persistJourneys() {
   if (saveJourneys(state.journeys)) state.journeys.forEach((j) => savedIds.add(j.id));
 }
@@ -442,19 +320,15 @@ function syncJourneys() {
 
 function deleteJourney(index) {
   const { id } = state.journeys[index];
-  syncJourneys(); // a payment may have finished in another tab
+  syncJourneys(); // it may already be deleted in another tab
   const journey = state.journeys.find((j) => j.id === id);
   if (!journey) {
     renderKeepingTab();
     return;
   }
-  const warning = {
-    paid: '\n\nIt was paid by card. Deleting it here does not refund the customer.',
-    pending: '\n\nA card payment was started for it. Check the result in the SumUp app first.',
-  }[journey.payment?.status];
   if (
     window.confirm(
-      `Delete the ${formatFare(journey.fare)} journey from ${formatDateTime(journey.date)}? This cannot be undone.${warning ?? ''}`
+      `Delete the ${formatFare(journey.fare)} journey from ${formatDateTime(journey.date)}? This cannot be undone.`
     )
   ) {
     state.journeys = state.journeys.filter((j) => j !== journey);
@@ -766,6 +640,4 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('storage', refreshJourneys);
 
 restoreTrip();
-const returnedFromPayment = handlePaymentReturn();
 render();
-if (returnedFromPayment) switchToTab('history');

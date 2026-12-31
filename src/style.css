@@ -457,40 +457,6 @@ body {
   cursor: pointer;
 }
 
-.btn-pay {
-  width: 100%;
-  min-height: 48px;
-  margin-top: 12px;
-  font-size: 15px;
-  background: var(--primary-soft);
-  color: var(--primary-strong);
-}
-
-.payment-status {
-  margin: 10px 0 0;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1.4;
-  color: var(--danger);
-}
-
-.payment-status.paid { color: var(--primary-strong); }
-.payment-status.pending { color: var(--accent); }
-
-.payment-notice {
-  margin: 0 0 14px;
-}
-
-.sumup-setup summary {
-  font-weight: 700;
-  color: var(--text-strong);
-  cursor: pointer;
-}
-
-.sumup-setup .btn {
-  margin-top: 12px;
-}
-
 @media (min-width: 480px) {
   #app {
     padding-top: 8px;

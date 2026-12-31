@@ -2,7 +2,8 @@ process.env.TZ = 'Europe/London';
 import test, { beforeEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  clearActiveTrip, dailySummary, loadActiveTrip, loadJourneys, saveActiveTrip, saveJourneys,
+  clearActiveTrip, dailySummary, loadActiveTrip, loadJourneys, mergeJourneys, removeSumUpData,
+  saveActiveTrip, saveJourneys,
 } from '../src/storage.js';
 
 const KEY = 'milecounter.journeys.v1';
@@ -75,4 +76,22 @@ test('cleared or damaged trips are not restored', () => {
   assert.equal(loadActiveTrip(), null);
   store.set('milecounter.active.v1', '{"status":"running"}');
   assert.equal(loadActiveTrip(), null);
+});
+
+test('merging tabs keeps stored updates and unsaved journeys', () => {
+  const stored = { id: 'a', fare: 5 };
+  assert.deepEqual(mergeJourneys([{ id: 'b' }, { id: 'a', fare: 4 }], [stored]), [{ id: 'b' }, stored]);
+});
+
+test('merging tabs drops journeys deleted elsewhere', () => {
+  const list = [{ id: 'new' }, { id: 'a' }, { id: 'b' }];
+  assert.deepEqual(mergeJourneys(list, [{ id: 'b' }], new Set(['a', 'b'])), [{ id: 'new' }, { id: 'b' }]);
+});
+
+test('leftover SumUp data is removed but journeys are kept', () => {
+  const plain = journey('2026-06-15T12:00:00.000Z');
+  store.set('milecounter.sumup.affiliateKey', 'key');
+  assert.deepEqual(removeSumUpData([{ ...plain, payment: { status: 'pending', refs: ['r'] } }]), [plain]);
+  assert.equal(store.has('milecounter.sumup.affiliateKey'), false);
+  assert.deepEqual(loadJourneys(), [plain]);
 });
