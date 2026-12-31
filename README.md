@@ -36,3 +36,7 @@ GPS needs an `https://` address (or `localhost`).
 - Distance driven while paused is not charged.
 - An unfinished journey is restored when the page reopens. After more than two minutes it comes back paused.
 - The screen is kept on during a journey where the browser supports it, because phones stop GPS for web pages when the screen locks.
+
+## Publishing
+
+Every change to `main` is tested and published to GitHub Pages by `.github/workflows/pages.yml`. In the repository's **Settings → Pages**, **Source** must be **GitHub Actions**.
