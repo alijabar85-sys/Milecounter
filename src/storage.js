@@ -58,6 +58,28 @@ export function saveJourneys(journeys) {
   }
 }
 
+// Another tab may hold newer records. Stored records win. Ones missing from
+// storage were deleted there if they had been saved before (savedIds);
+// otherwise they never got there: keep.
+export function mergeJourneys(inMemory, stored, savedIds = new Set()) {
+  const ids = new Set(stored.map((j) => j.id));
+  return [...inMemory.filter((j) => !ids.has(j.id) && !savedIds.has(j.id)), ...stored];
+}
+
+// Card payments were removed: clear what they left on the device, keeping the
+// journeys themselves.
+export function removeSumUpData(journeys) {
+  try {
+    localStorage.removeItem('milecounter.sumup.affiliateKey');
+  } catch {
+    // storage unavailable - nothing was saved
+  }
+  if (!journeys.some((j) => 'payment' in j)) return journeys;
+  const cleaned = journeys.map(({ payment, ...journey }) => journey);
+  saveJourneys(cleaned);
+  return cleaned;
+}
+
 export function saveActiveTrip(trip, now = Date.now()) {
   try {
     localStorage.setItem(ACTIVE_KEY, JSON.stringify({ ...trip, savedAt: now }));
